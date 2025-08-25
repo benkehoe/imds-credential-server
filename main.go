@@ -23,7 +23,6 @@ import (
 	"encoding/json"
 	"errors"
 	"flag"
-	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -48,7 +47,29 @@ type errorBody struct {
 	Error innerError
 }
 
-func writeError(w http.ResponseWriter, status int, code, message string) {
+var (
+	errorInvalidToken    = errors.New("the IMDSv2 token is invalid")
+	errorExpiredToken    = errors.New("the IMDSv2 token has expired")
+	errorInvalidTokenTtl = errors.New("the IMDSv2 token has invalid TTL")
+)
+
+func writeError(w http.ResponseWriter, status int, message string, err error, debug bool) {
+	writeErrorCode(w, status, http.StatusText(status), message, err, debug)
+}
+
+func writeErrorCode(w http.ResponseWriter, status int, code, message string, err error, debug bool) {
+	if debug {
+		if err != nil {
+			log.Printf("Error %d: %s, %s\n", status, message, err.Error())
+		} else {
+			log.Printf("Error %d: %s\n", status, message)
+		}
+	} else {
+		if status == http.StatusInternalServerError {
+			log.Println(err)
+		}
+	}
+
 	w.Header().Add("Content-type", "application/json")
 	w.WriteHeader(http.StatusMethodNotAllowed)
 	errorBody := errorBody{
@@ -64,11 +85,31 @@ func writeError(w http.ResponseWriter, status int, code, message string) {
 	w.Write(bodyBytes)
 }
 
+func dumpHeaders(hdrs http.Header, method string, debug bool) {
+	if debug {
+		log.Printf("Request headers in %s:\n", method)
+		for name, values := range hdrs {
+			for _, value := range values {
+				log.Println("-", name, "=", value)
+			}
+		}
+	}
+}
+
+func dumpResponse(response, method string, debug bool) {
+	if debug {
+		log.Printf("Response from %s:\n", method)
+		log.Println(response)
+		log.Printf("Completed %s.\n", method)
+	}
+}
+
 type Config struct {
 	secret        []byte
 	AwsConfig     aws.Config
 	PrincipalArn  string
 	PrincipalName string
+	Debug         bool
 }
 
 func NewConfig(awsCfg aws.Config) *Config {
@@ -130,25 +171,25 @@ func (cfg *Config) EncodeToken(ttl time.Duration) []byte {
 func (cfg *Config) ValidateToken(token string) error {
 	parts := strings.Split(token, ".")
 	if len(parts) != 2 {
-		return errors.New("The IMDSv2 token is invalid")
+		return errorInvalidToken
 	}
 	encodedExpirationStr := parts[0]
 	macStr := parts[1]
 
 	expirationBytes, err := base64.URLEncoding.DecodeString(encodedExpirationStr)
 	if err != nil {
-		return errors.New("The IMDSv2 token is invalid")
+		return errorInvalidToken
 	}
 
 	var expiration time.Time
 	err = expiration.UnmarshalText(expirationBytes)
 	if err != nil {
-		return errors.New("The IMDSv2 token is invalid")
+		return errorInvalidToken
 	}
 
 	macBytes, err := base64.URLEncoding.DecodeString(macStr)
 	if err != nil {
-		return errors.New("The IMDSv2 token is invalid")
+		return errorInvalidToken
 	}
 
 	mac := hmac.New(sha256.New, cfg.secret)
@@ -156,41 +197,43 @@ func (cfg *Config) ValidateToken(token string) error {
 
 	expectedMacBytes := mac.Sum(nil)
 	if !hmac.Equal(expectedMacBytes, macBytes) {
-		return errors.New("The IMDSv2 token is invalid")
+		return errorInvalidToken
 	}
 
 	now := time.Now().UTC()
 	if expiration.Before(now) {
-		return errors.New("The IMDSv2 token has expired")
+		return errorExpiredToken
 	}
 
 	return nil
 }
 
 func (cfg *Config) handleTokenRequest(w http.ResponseWriter, req *http.Request) {
+	dumpHeaders(req.Header, "handleTokenRequest", cfg.Debug)
+
 	if req.Method != http.MethodPut {
-		writeError(w, http.StatusMethodNotAllowed, "MethodNotAllowed", "Token must be obtained with PUT")
+		writeError(w, http.StatusMethodNotAllowed, "Token must be obtained with PUT", nil, cfg.Debug)
 		return
 	}
 
 	forwardedFor := req.Header.Get("x-forwarded-for")
 	if forwardedFor != "" {
-		writeError(w, http.StatusUnauthorized, "InvalidHeader", "Token requests can't contain X-Forwarded-For")
+		writeErrorCode(w, http.StatusUnauthorized, "InvalidHeader", "Token requests can't contain X-Forwarded-For", nil, cfg.Debug)
 		return
 	}
 
 	ttlStr := req.Header.Get("x-aws-ec2-metadata-token-ttl-seconds")
 	if ttlStr == "" {
-		writeError(w, http.StatusUnauthorized, "MissingTTL", "The IMDSv2 token expiration header is missing")
+		writeErrorCode(w, http.StatusUnauthorized, "MissingTTL", "The IMDSv2 token expiration header is missing", nil, cfg.Debug)
 		return
 	}
 	ttlInt, err := strconv.Atoi(ttlStr)
 	if err != nil {
-		writeError(w, http.StatusUnauthorized, "InvalidTTL", "The IMDSv2 token expiration is invalid")
+		writeErrorCode(w, http.StatusUnauthorized, "InvalidTTL", "The IMDSv2 token expiration is invalid", err, cfg.Debug)
 		return
 	}
 	if ttlInt <= 0 || ttlInt > 21600 {
-		writeError(w, http.StatusUnauthorized, "InvalidTTL", "The IMDSv2 token expiration is invalid")
+		writeErrorCode(w, http.StatusUnauthorized, "InvalidTTL", "The IMDSv2 token expiration is invalid", errorInvalidTokenTtl, cfg.Debug)
 		return
 	}
 	ttl := time.Second * time.Duration(ttlInt)
@@ -201,36 +244,45 @@ func (cfg *Config) handleTokenRequest(w http.ResponseWriter, req *http.Request) 
 	w.Header().Add("x-aws-ec2-metadata-token-ttl-seconds", ttlStr)
 	w.Header().Add("Content-type", "text/plain")
 	w.Write(bodyBytes)
+
+	dumpResponse(string(bodyBytes), "handleTokenRequest", cfg.Debug)
 }
 
 func (cfg *Config) handleRequest(w http.ResponseWriter, req *http.Request) {
+	dumpHeaders(req.Header, "handleRequest", cfg.Debug)
+
 	if req.Method != http.MethodGet {
-		writeError(w, http.StatusMethodNotAllowed, "MethodNotAllowed", "Method not allowed")
+		writeError(w, http.StatusMethodNotAllowed, "Method not allowed", nil, cfg.Debug)
 		return
 	}
 
 	token := req.Header.Get("x-aws-ec2-metadata-token")
 	if token == "" {
-		writeError(w, http.StatusUnauthorized, "MissingToken", "The IMDSv2 token header is missing")
+		writeErrorCode(w, http.StatusUnauthorized, "MissingToken", "The IMDSv2 token header is missing", nil, cfg.Debug)
 		return
 	}
 	if err := cfg.ValidateToken(token); err != nil {
-		writeError(w, http.StatusUnauthorized, "InvalidToken", err.Error())
+		writeErrorCode(w, http.StatusUnauthorized, "InvalidToken", "Unable to validate token", err, cfg.Debug)
 		return
 	}
 
 	if req.URL.Path == "/latest/meta-data/iam/security-credentials/" {
 		cfg.handleRoleRequest(w, req)
-		return
 	} else {
 		role := req.URL.Path[len("/latest/meta-data/iam/security-credentials/"):]
 		cfg.handleCredentialRequest(w, req, role)
+	}
+
+	if cfg.Debug {
+		log.Println("Completed handleRequest.")
 	}
 }
 
 func (cfg *Config) handleRoleRequest(w http.ResponseWriter, req *http.Request) {
 	w.Header().Add("Content-type", "text/plain")
 	io.WriteString(w, cfg.PrincipalName)
+
+	dumpResponse(cfg.PrincipalName, "handleRoleRequest", cfg.Debug)
 }
 
 // This is based on the example output in the IMDS documentation:
@@ -329,20 +381,20 @@ func (cfg *Config) GenerateResponse() (Response, error) {
 func (cfg *Config) handleCredentialRequest(w http.ResponseWriter, req *http.Request, role string) {
 	response, err := cfg.GenerateResponse()
 	if err != nil {
-		log.Println(err)
-		writeError(w, http.StatusInternalServerError, "InternalServerError", "Something went wrong")
+		writeError(w, http.StatusInternalServerError, "Something went wrong", err, cfg.Debug)
 		return
 	}
 
 	bodyBytes, err := json.Marshal(response)
 	if err != nil {
-		log.Println(err)
-		writeError(w, http.StatusInternalServerError, "InternalServerError", "Something went wrong")
+		writeError(w, http.StatusInternalServerError, "Something went wrong", err, cfg.Debug)
 		return
 	}
 
 	w.Header().Add("Content-type", "application/json")
 	w.Write(bodyBytes)
+
+	dumpResponse(string(bodyBytes), "handleCredentialRequest", cfg.Debug)
 }
 
 /*
@@ -357,42 +409,45 @@ func (cfg *Config) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	} else if strings.HasPrefix(req.URL.Path, "/latest/meta-data/iam/security-credentials/") {
 		cfg.handleRequest(w, req)
 	} else {
-		writeError(w, http.StatusNotFound, "InvalidPath", "Invalid path")
+		writeErrorCode(w, http.StatusNotFound, "InvalidPath", "Invalid path", nil, cfg.Debug)
 	}
 }
 
 func main() {
-	spec := flag.String("port", "", "[HOST:]PORT, can provide as a positional arg")
-	profile := flag.String("profile", "", "A config profile to use")
+	var spec, profile string
+	var debug bool
+	flag.StringVar(&spec, "port", "", "[HOST:]PORT, can provide as a positional arg")
+	flag.StringVar(&profile, "profile", "", "A config profile to use")
+	flag.BoolVar(&debug, "verbose", debug, "Show debug output, exposes sensitive information")
 	flag.Parse()
 
-	if *spec == "" {
-		*spec = flag.Arg(0)
+	if spec == "" {
+		spec = flag.Arg(0)
 	}
-	if *spec == "" {
-		fmt.Fprintln(os.Stderr, "Error: Port not specified")
-		os.Exit(1)
+	if spec == "" {
+		log.Fatalln("Error: Port not specified")
 	}
-	if *spec == "version" {
-		fmt.Println(Version)
+	if spec == "version" {
+		log.Println(Version)
 		os.Exit(0)
 	}
-	_, err := strconv.Atoi(*spec)
+	_, err := strconv.Atoi(spec)
 	if err == nil {
-		*spec = ":" + *spec
+		spec = ":" + spec
 	}
-	if strings.HasPrefix(*spec, ":") {
-		*spec = "localhost" + *spec
+	if strings.HasPrefix(spec, ":") {
+		spec = "localhost" + spec
 	}
 
-	awsConfig, err := config.LoadDefaultConfig(context.TODO(), config.WithSharedConfigProfile(*profile))
+	awsConfig, err := config.LoadDefaultConfig(context.TODO(), config.WithSharedConfigProfile(profile))
 	if err != nil {
 		log.Fatal(err)
 	}
 
 	config := NewConfig(awsConfig)
+	config.Debug = debug
 
-	fmt.Printf("Identity: %s\n", config.PrincipalArn)
+	log.Printf("Identity: %s\n", config.PrincipalArn)
 
-	log.Fatal(http.ListenAndServe(*spec, config))
+	log.Fatal(http.ListenAndServe(spec, config))
 }
